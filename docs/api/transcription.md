@@ -4,10 +4,14 @@
 Pass a prepared `STTEngineBase` instance and the complete PCM audio as `bytes` in the engine's
 accepted input format. The function feeds the PCM to `engine.stream()` and returns a `list[Final]`
 containing the original final events in utterance order. Each event retains its utterance ID,
-audio offset, text, and speaker label, including when an utterance produces multiple final events.
+audio offset, text, speaker label, and metadata, including when an utterance produces multiple
+final events.
 
-`Partial`, `UtteranceStart`, and `UtteranceEnd` events are excluded. A stream without final text
-returns `[]`. Stream errors propagate unchanged, including a failure after some final events.
+`Partial`, `UtteranceStart`, and `UtteranceEnd` events are excluded. Metadata-only finals with
+empty text are included; a stream without any `Final` returns `[]`. Check each result's `text`
+for recognized words: a non-empty list or a final event count does not establish that text was
+recognized. See the [metadata types and validation rules](events.md#final-metadata).
+Stream errors propagate unchanged, including a failure after some final events.
 The function does not return partial results on failure.
 
 The caller prepares and closes the engine and keeps all its operations on one event loop.
@@ -33,8 +37,9 @@ async def recognize_utterance(engine: STTEngineBase, pcm: bytes) -> list[Final]:
 
 All supplied samples, including internal silence, belong to one decode. Chunk boundaries do not
 change the submitted audio. Voice detection and `min_voiced_s` do not filter the input. Empty PCM
-skips decoding and emits no events. Non-empty audio without recognized text still closes a single
-`UtteranceStart` / `UtteranceEnd` pair, so this function returns `[]` in both cases.
+skips decoding and emits no events. Non-empty audio with neither final text nor metadata closes
+a single `UtteranceStart` / `UtteranceEnd` pair and returns `[]`. When the decoder supplies metadata
+without text, this function returns the metadata-only `Final` events, preserving their records.
 
 Each call returns new results. Utterance IDs and offsets are relative to that call's PCM, starting
 with utterance 1 at audio offset zero. Final offsets retain the recognizer's position within that

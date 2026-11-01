@@ -12,6 +12,7 @@ from functools import wraps
 from pathlib import Path
 
 from listenflow._async import cancel_once, finish
+from listenflow._metadata import MetadataRecord, _validate_metadata
 from listenflow.events import Final, Partial, TranscriptEvent, UtteranceEnd, UtteranceStart
 
 
@@ -322,9 +323,21 @@ class ProvisionalObservation:
 
 @dataclass(frozen=True, slots=True)
 class FinalObservation:
+    """A committed recognition result with optional engine-defined records.
+
+    Metadata is keyword-only and defaults to (). Equality and hashing use only
+    text, source_offset_s, and speaker, so changing metadata cannot revise an
+    already delivered observation. Invalid metadata structures raise TypeError;
+    nonfinite floats raise ValueError at construction.
+    """
+
     text: str
     source_offset_s: float
     speaker: int | str | None = None
+    metadata: tuple[MetadataRecord, ...] = field(default=(), kw_only=True, compare=False)
+
+    def __post_init__(self) -> None:
+        _validate_metadata(self.metadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,11 +380,12 @@ class UtteranceBoundarySession:
 
     finish_input returns None and measures the final short block without zero
     padding. Drain finalize_events afterward: if that block starts an utterance,
-    its UtteranceStart is returned there before its UtteranceEnd. A non-empty
-    recognition observation arriving first instead returns the held start before
-    its text events. maybe_end_event waits while the start is held. At input end,
-    an open utterance closes at the actual input duration without adding silence;
-    a provisional observation timestamp beyond input end remains a lower bound.
+    its UtteranceStart is returned there before its UtteranceEnd. A recognition
+    observation with text or metadata arriving first instead returns the held
+    start before its events. maybe_end_event waits while the start is held. At
+    input end, an open utterance closes at the actual input duration without
+    adding silence; a provisional observation timestamp beyond input end remains
+    a lower bound.
 
     Only silence_threshold_s can be positional. Set voice_rms_threshold and all
     remaining fields by keyword; removed peak keywords and positional threshold
@@ -533,15 +547,18 @@ class UtteranceBoundarySession:
         utterance_id: int | None = None,
     ) -> list[TranscriptEvent]:
         state, is_current = self._event_state(utterance_id)
-        if not observation.text or observation in state.seen_final_observations:
+        if observation in state.seen_final_observations:
             return []
         state.seen_final_observations.add(observation)
+        if not observation.text and not observation.metadata:
+            self._store_event_state(state, is_current=is_current)
+            return []
         events = self._ensure_state_started(
             state,
             observation.source_offset_s,
             is_current=is_current,
         )
-        if not state.emitted_partial:
+        if observation.text and not state.emitted_partial:
             events.append(
                 Partial(
                     utterance_id=state.utterance_id,
@@ -560,6 +577,7 @@ class UtteranceBoundarySession:
                 ts_offset_s=observation.source_offset_s,
                 text=observation.text,
                 speaker=observation.speaker,
+                metadata=observation.metadata,
             )
         )
         state.emitted_final = True
@@ -855,8 +873,9 @@ class UtteranceDecodePipeline:
         """Decode automatic boundaries, or the whole input once with SINGLE.
 
         SINGLE retains all PCM until end of input, bypassing voice detection and
-        min_voiced_s. Non-empty input emits one start/end pair even without text;
-        empty input emits nothing and is not decoded. Offsets start at zero.
+        min_voiced_s. Non-empty input emits one start/end pair; metadata-only
+        results also emit Final with empty text. Empty input emits nothing and is
+        not decoded. Offsets start at zero.
         """
         if not isinstance(segmentation, Segmentation):
             raise ValueError("segmentation must be Segmentation.AUTO or Segmentation.SINGLE")

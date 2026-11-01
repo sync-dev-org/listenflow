@@ -58,10 +58,11 @@ async def recognize_pcm(engine: STTEngineBase, pcm: bytes) -> list[Final]:
 ```
 
 The function consumes `engine.stream()` and returns only its `Final` events in utterance order,
-preserving their IDs, timestamps, text, and speaker labels. It returns `[]` when no final text is
-emitted and propagates stream errors unchanged. The caller prepares and closes the engine and
-supplies PCM matching its input format. Audio file reading and format conversion belong to the
-application. See the [complete PCM transcription API](api/transcription.md).
+preserving their IDs, timestamps, text, speaker labels, and metadata. Metadata-only results with
+empty text are included; `[]` means no `Final` was emitted. Stream errors propagate unchanged.
+The caller prepares and closes the engine and supplies PCM matching its input format. Audio file
+reading and format conversion belong to the application. See the
+[complete PCM transcription API](api/transcription.md).
 
 For audio the application has already selected as one utterance, use
 `await transcribe_utterance(engine, pcm)`. This core function requests
@@ -72,8 +73,9 @@ the request raises `ConfigurationError` before recognition.
 
 SINGLE submits all audio once at end of input, regardless of silence or chunk boundaries, and
 bypasses voice detection and `min_voiced_s`. Empty PCM skips decoding and returns `[]`; audio
-without text also returns `[]`. Results keep offsets from this call's PCM and do not change earlier
-final events. The application retains audio and chooses the contiguous range to resubmit when
+with neither final text nor metadata also returns `[]`. Metadata-only results are included even
+with empty text. Results keep offsets from this call's PCM and do not change earlier final events.
+The application retains audio and chooses the contiguous range to resubmit when
 speech continues. The caller prepares and closes the engine, and concurrent streams are rejected
 without disturbing the first. `transcribe()` keeps the engine's default segmentation behavior.
 
@@ -102,12 +104,25 @@ Each event carries an utterance ID, an audio offset in seconds from the start of
 | --- | --- | --- |
 | `UtteranceStart` | `utterance_start` | Start of an utterance. |
 | `Partial` | `partial` | Provisional text and an optional speaker label. |
-| `Final` | `final` | Committed text and an optional speaker label. |
+| `Final` | `final` | A committed result with optional speaker and metadata records; text may be empty. |
 | `UtteranceEnd` | `utterance_end` | End of an utterance. |
 
 `TranscriptEvent` is the union of these four types. Interpret provisional text according to
 `engine.capabilities.partial_mode`. Append `Final` events to the committed transcript; committed
 text is not revised. An utterance may produce more than one `Final` event.
+
+`FinalObservation` and `Final` accept keyword-only `metadata`, defaulting to `()`, with type
+`tuple[MetadataRecord, ...]`. The public `MetadataRecord` alias is an ordered tuple of
+`(str, MetadataValue)` pairs. `MetadataValue` accepts built-in `str`, `int`, finite `float`, `bool`,
+`None`, and tuples of these values, including nested tuples. Each engine module defines its keys,
+values, and units; the core preserves the records and their order. Invalid structures raise
+`TypeError` at construction; nonfinite floats raise `ValueError`.
+
+A result with metadata and empty text emits a `Final` without an empty `Partial`. Both complete
+PCM functions include this result. Check `Final.text` for recognized words: counting final events
+or checking that a collector returned a non-empty list does not establish that text was recognized.
+Results with neither text nor metadata produce no `Final`. The first records for an observation
+are retained when it repeats in the same utterance; they cannot be replaced later.
 
 See the [transcript event API](api/events.md).
 
@@ -154,7 +169,7 @@ Import an installed module outside that table explicitly with `import listenflow
 Before that import, accessing an unlisted module as `listenflow.<name>` raises `AttributeError`.
 If the module is missing, the explicit import raises Python's standard `ModuleNotFoundError`,
 whose `name` identifies the missing module. Standalone helper validation keeps standard errors.
-Recognition without text remains a normal utterance start/end pair.
+Recognition without final text or metadata remains a normal utterance start/end pair.
 
 ## Build an engine module
 
@@ -200,10 +215,10 @@ the stream's block alignment or voice decisions.
 `FinalObservation` records into transcript events. Call `observe_pcm()` as audio arrives, feed the
 recognizer's observations, and call `finish_input()` followed by `finalize_events()` at the end of
 input. `finish_input()` returns `None`; if the last short block starts an utterance, its start
-event is returned by `finalize_events()` before its end event. If a non-empty recognition observation
-arrives first, its returned events begin with that held start. `maybe_end_event()` waits until
-the start has been delivered. This direct path fits engines that
-already stream recognition observations and leaves closing an utterance to `maybe_end_event()`.
+event is returned by `finalize_events()` before its end event. If a recognition observation with
+text or metadata arrives first, its returned events begin with that held start. `maybe_end_event()`
+waits until the start has been delivered. This direct path fits engines that already stream
+recognition observations and leaves closing an utterance to `maybe_end_event()`.
 Use the pipeline for chunk-independent segmentation when a chunk can contain several utterances.
 
 `UtteranceDecodePipeline` fits engines that decode complete utterances. Configure silence, voice
@@ -212,9 +227,9 @@ decoding callback. In AUTO mode, `min_voiced_s` defaults to `0.0`, which decodes
 A positive value skips decoding utterances whose voiced span is shorter than that many seconds, including utterances
 closed at end of input. The span runs from the beginning of the first voiced block to the end of the
 last voiced block, including any silence between them, and excludes preroll and trailing silence.
-Skipped utterances emit only `UtteranceStart` and `UtteranceEnd`; the start event still arrives as
-soon as the first voiced block is available. The example below uses a minimum voiced span of 0.2
-seconds:
+Skipped utterances create no metadata and emit only `UtteranceStart` and `UtteranceEnd`; the start
+event still arrives as soon as the first voiced block is available. The example below uses a
+minimum voiced span of 0.2 seconds:
 
 ```python
 from collections.abc import Awaitable, Callable, Iterable

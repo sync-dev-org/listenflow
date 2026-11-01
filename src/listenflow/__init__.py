@@ -7,6 +7,7 @@ import importlib
 __path__ = __import__("pkgutil").extend_path(__path__, __name__)
 
 from listenflow._version import __version__
+from listenflow._metadata import MetadataRecord, MetadataValue
 from listenflow.engine import (
     ClosedUtterance,
     DiarizationMode,
@@ -57,6 +58,8 @@ __all__ = [
     "FinalizationMode",
     "HealthSnapshot",
     "InferenceError",
+    "MetadataRecord",
+    "MetadataValue",
     "ModuleNotInstalledError",
     "OfflineModelDirectorySource",
     "Partial",

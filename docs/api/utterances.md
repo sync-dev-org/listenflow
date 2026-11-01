@@ -40,11 +40,28 @@ chunk-independent segmentation of several utterances within one chunk.
 
 At input end, call `finish_input()` and then drain `finalize_events()`. `finish_input()` returns
 `None`. If the last short block contains the first voice, `finalize_events()` returns its
-`UtteranceStart` followed by its `UtteranceEnd`. If a non-empty recognition observation arrives
-first, its returned events begin with that held start; `maybe_end_event()` waits until the start
-has been delivered. An open utterance closes at the actual input end, without adding silence;
+`UtteranceStart` followed by its `UtteranceEnd`. If a recognition observation with text or metadata
+arrives first, its returned events begin with that held start; `maybe_end_event()` waits until the
+start has been delivered. An open utterance closes at the actual input end, without adding silence;
 a provisional observation timestamp beyond input end remains a lower bound. An end already
 confirmed by silence retains its timestamp.
+
+`FinalObservation.metadata` is keyword-only, defaults to `()`, and has type
+`tuple[MetadataRecord, ...]`. The public aliases `MetadataRecord` and `MetadataValue` define
+ordered key/value records using built-in immutable values. See the [metadata schema and validation
+rules](events.md#final-metadata). The session passes all records to the corresponding `Final`,
+preserving content, order, utterance ID, source timestamp, and speaker.
+
+Observation equality and hashing use only `text`, `source_offset_s`, and `speaker`. Repeating an
+observation in the same utterance emits no additional `Final` and keeps the first records, even
+when the repeated observation has different metadata. Records must accompany the original result;
+there is no later update operation. `Final` equality and hashing include metadata.
+
+An observation with metadata and empty text emits a metadata-only `Final` without an empty
+`Partial`. Earlier provisional text is not committed when the utterance or input ends. An
+observation with neither text nor metadata emits no final event. Check `Final.text` for recognized
+words; a `Final` count or non-empty `transcribe()` or `transcribe_utterance()` result can represent
+metadata alone.
 
 ::: listenflow.engine.ProvisionalObservation
 
@@ -70,9 +87,10 @@ silence and chunk boundaries do not split the utterance. Voice detection, prerol
 The first non-empty chunk produces `UtteranceStart(1, 0.0)`. The decoder receives a `ClosedUtterance`
 with ID 1, start offset 0.0, and end offset equal to the complete input duration at 16 kHz. Decoding
 begins only after input ends. Observations produce the ordinary partial and final events, and
-`UtteranceEnd` closes the one pair at the complete input duration. Without recognized text, only
-the start/end pair is emitted. Zero-length input, including a sequence of empty chunks, is not
-decoded and emits no events. Each stream starts IDs and offsets again from its own PCM.
+`UtteranceEnd` closes the one pair at the complete input duration. With neither final text nor
+metadata, only the start/end pair is emitted; metadata alone also produces a `Final` with empty
+text. Zero-length input, including a sequence of empty chunks, is not decoded and emits no events.
+Each stream starts IDs and offsets again from its own PCM.
 
 AUTO closes at the first block boundary at or beyond `silence_threshold_s` of subthreshold audio
 after the last voiced block, rounding the silence duration up to blocks. The default `0.8` seconds
@@ -81,6 +99,10 @@ utterance closes at the actual input end. `min_voiced_s` measures the first voic
 through the last voiced block's end, including intervening silence and excluding preroll and
 trailing silence. Preroll retains the configured number of samples before the first voiced block,
 limited by input start and the previous utterance's end.
+
+Utterances shorter than `min_voiced_s` are not decoded and create no metadata. They emit only
+`UtteranceStart` and `UtteranceEnd`, including when input ends before silence closes them. SINGLE
+bypasses this filter.
 
 Both modes validate complete s16le or float32 samples. Invalid segmentation or incomplete samples
 raise `ValueError` on this standalone helper; `STTEngineBase` reports invalid stream configuration

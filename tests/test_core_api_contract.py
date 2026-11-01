@@ -122,6 +122,7 @@ def test_sync_helpers_are_package_root_exports() -> None:
 
 
 @pytest.mark.req("SP-LF-063")
+@pytest.mark.req("SP-LF-103")
 def test_package_root_does_not_publish_language_constants_or_validators() -> None:
     """core の公開名は言語の定数や検証の関数を持たない許可集合と一致する。
 
@@ -144,6 +145,8 @@ def test_package_root_does_not_publish_language_constants_or_validators() -> Non
         "FinalizationMode",
         "HealthSnapshot",
         "InferenceError",
+        "MetadataRecord",
+        "MetadataValue",
         "ModuleNotInstalledError",
         "OfflineModelDirectorySource",
         "Partial",

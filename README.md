@@ -65,9 +65,10 @@ async def recognize_pcm(engine: STTEngineBase, pcm: bytes) -> list[Final]:
 
 The caller prepares and closes the engine; `transcribe()` only consumes its `stream()`.
 Supply complete PCM matching the engine's input format. The function preserves each final event's
-utterance ID, timestamp, text, and speaker label, excludes other event types, and returns `[]`
-when no final text is emitted. Stream errors propagate unchanged. The application reads audio
-files and converts formats before calling the function.
+utterance ID, timestamp, text, speaker label, and metadata, excludes other event types, and includes
+metadata-only results with empty `text`. It returns `[]` when no `Final` is emitted. Stream errors
+propagate unchanged. The application reads audio files and converts formats before calling the
+function.
 
 See the [complete PCM transcription API](https://sync-dev-org.github.io/listenflow/api/transcription/).
 
@@ -90,7 +91,8 @@ The engine must declare `engine.capabilities.single_utterance == True`. The func
 `Segmentation` is available from `listenflow`; `AUTO` is the default for ordinary `stream()` calls.
 SINGLE retains all supplied audio through end of input and decodes it once, regardless of chunk
 boundaries or internal silence. Voice detection and `min_voiced_s` do not filter this input.
-Empty PCM is not decoded and returns `[]`; audio without recognized text also returns `[]`.
+Empty PCM is not decoded and returns `[]`. Audio with neither final text nor metadata returns `[]`;
+metadata-only `Final` events are included even when their `text` is empty.
 Offsets and utterance IDs start from this call's input, and earlier final events remain unchanged.
 
 The application owns the retained audio and chooses which contiguous range to submit again when
@@ -150,12 +152,45 @@ audio, and a `kind`.
 | --- | --- | --- |
 | `UtteranceStart` | `utterance_start` | An utterance has started. |
 | `Partial` | `partial` | Provisional text, with an optional speaker label. |
-| `Final` | `final` | Committed text, with an optional speaker label. |
+| `Final` | `final` | A committed result, with optional speaker and metadata records; text may be empty. |
 | `UtteranceEnd` | `utterance_end` | The utterance has ended. |
 
 Use `Partial` for a provisional display according to the engine's `partial_mode`. Append `Final`
 events to the committed transcript; committed text is not revised. An utterance can contain more
 than one `Final` event. `TranscriptEvent` is the union of the four event types.
+
+### Records attached to final results
+
+`FinalObservation` and `Final` have a keyword-only `metadata: tuple[MetadataRecord, ...]` field,
+defaulting to `()`. The types are exported from `listenflow`:
+
+- `MetadataValue`: `str`, `int`, finite `float`, `bool`, `None`, or a tuple of these values, including nested tuples.
+- `MetadataRecord`: `tuple[tuple[str, MetadataValue], ...]`, an ordered sequence of key/value pairs.
+
+For example, an engine can report a decision without returning text:
+
+```python
+from listenflow import FinalObservation, MetadataRecord
+
+record: MetadataRecord = (("reason", "phrase"),)
+observation = FinalObservation("", source_offset_s=0.0, metadata=(record,))
+```
+
+The session or pipeline passes these records to the corresponding `Final` without interpreting
+their keys or values. Each engine module defines their meanings and units. Only built-in immutable
+values are accepted. Invalid structures raise `TypeError` at construction; NaN and infinities raise
+`ValueError`, including inside tuples. Valid records support hashing and pickle.
+
+`FinalObservation` equality and hashing use `text`, `source_offset_s`, and `speaker`, excluding
+metadata. Repeating the same observation in one utterance keeps the first result and its records.
+`Final` equality and hashing include metadata. Records must accompany the original observation;
+they cannot be added or replaced later.
+
+A result with empty text and non-empty metadata emits `Final(text="", metadata=...)`, without an
+empty `Partial` or a later commitment of the preceding provisional text. A result with neither
+text nor metadata emits no `Final`. Both `transcribe()` and `transcribe_utterance()` retain
+metadata-only results. Check each `Final.text` for recognized words; a `Final` count or a non-empty
+collector result does not establish that text was recognized.
 
 ## Capabilities and health
 
@@ -225,7 +260,7 @@ If the module is missing, the explicit import raises Python's standard `ModuleNo
 whose `name` identifies the missing module.
 
 Standalone PCM, utterance, model-source, and capability helpers retain their standard validation
-errors. An utterance without recognized text remains a normal start/end event pair.
+errors. An utterance without final text or metadata remains a normal start/end event pair.
 
 ## Build an engine module
 
@@ -271,7 +306,8 @@ for a hook example.
   across chunks, so empty chunks and different chunk sizes do not change block alignment.
 - `UtteranceBoundarySettings` configures the silence threshold, RMS threshold, preroll, and
   minimum voiced span (`min_voiced_s`, default `0.0`). In AUTO mode, the pipeline skips decoding
-  shorter utterances and emits only `UtteranceStart` and `UtteranceEnd`; the start event remains immediate.
+  shorter utterances and emits only `UtteranceStart` and `UtteranceEnd`, without creating metadata;
+  the start event remains immediate.
   The voiced span runs from the first voiced block's start to the last voiced block's end.
   Silence closes an utterance at the first block boundary at or beyond `silence_threshold_s` after
   the last voiced block: the silence duration is rounded up to blocks. The default `0.8` seconds
@@ -280,8 +316,8 @@ for a hook example.
 - `UtteranceBoundarySession` tracks audio offsets and utterance IDs. Feed PCM through
   `observe_pcm()` and recognition results through `observe_provisional()` or `observe_final()`.
   Call `finish_input()` when input ends, then drain `finalize_events()`.
-  A start detected in the final short block is returned there, or before any non-empty recognition
-  observation received first. `maybe_end_event()` waits until that start has been delivered.
+  A start detected in the final short block is returned there, or before a recognition observation
+  with text or metadata received first. `maybe_end_event()` waits until that start has been delivered.
 - `UtteranceDecodePipeline` receives PCM while decoding closed utterances in order. Its async
   `decode_utterance` callback receives a `ClosedUtterance` and returns an iterable of
   `ProvisionalObservation` or `FinalObservation` records. `stream()` yields transcript events

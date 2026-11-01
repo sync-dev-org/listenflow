@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, Literal, TypeAlias
+
+from listenflow._metadata import MetadataRecord, _validate_metadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,9 +26,21 @@ class Partial(TranscriptEventBase):
 
 @dataclass(frozen=True, slots=True)
 class Final(TranscriptEventBase):
+    """A committed result, optionally containing engine-defined metadata records.
+
+    Text may be empty when metadata is present. Metadata is keyword-only and
+    defaults to (), and participates in equality and hashing. Records contain
+    built-in immutable values; invalid structures raise TypeError and nonfinite
+    floats raise ValueError at construction.
+    """
+
     text: str
     speaker: int | str | None = None
+    metadata: tuple[MetadataRecord, ...] = field(default=(), kw_only=True)
     kind: ClassVar[Literal["final"]] = "final"
+
+    def __post_init__(self) -> None:
+        _validate_metadata(self.metadata)
 
 
 @dataclass(frozen=True, slots=True)
