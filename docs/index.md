@@ -160,13 +160,10 @@ Consumer cancellation stays `asyncio.CancelledError`; engine closure cancels ope
 
 `STTError` is the base for `ConfigurationError` (`ValueError`), `EngineStateError` (`RuntimeError`),
 `EngineClosedError` (an `EngineStateError`), `InferenceError` (`RuntimeError`),
-`EnvironmentUnavailableError` (`RuntimeError`), and `ModuleNotInstalledError` (`ImportError`).
-Environment problems are reported during preparation. `ModuleNotInstalledError` provides installation
-guidance and chains the original import error when accessing a missing module listed in the core's
-module table as `listenflow.<name>`. The table contains only engine modules published on PyPI.
+and `EnvironmentUnavailableError` (`RuntimeError`). Environment problems are reported during preparation.
 
-Import an installed module outside that table explicitly with `import listenflow.<name>`.
-Before that import, accessing an unlisted module as `listenflow.<name>` raises `AttributeError`.
+Import an installed engine module explicitly with `import listenflow.<name>`.
+Before that import, accessing the module as `listenflow.<name>` raises `AttributeError`.
 If the module is missing, the explicit import raises Python's standard `ModuleNotFoundError`,
 whose `name` identifies the missing module. Standalone helper validation keeps standard errors.
 Recognition without final text or metadata remains a normal utterance start/end pair.
@@ -191,6 +188,11 @@ decode fields through `_health_details()`.
 
 The module owns model loading, recognition, runtime dependencies, configuration, and supported
 platforms. Use the shared utterance helpers when they match the engine's recognition interface.
+
+Import core helpers from `listenflow`. The root export `validate_input_format(input_format,
+target=..., accepted=...)` checks an engine's input format against a tuple of `EngineInputFormat`
+members and returns an accepted member unchanged. An unsupported format or a value that is not an
+`EngineInputFormat` raises `ValueError` naming the target and accepted formats.
 
 To support SINGLE, declare `single_utterance=True`, accept the keyword-only
 `segmentation=Segmentation.AUTO` argument in `_recognize()`, and forward it to

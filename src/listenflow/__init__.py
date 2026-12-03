@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-
 __path__ = __import__("pkgutil").extend_path(__path__, __name__)
 
 from listenflow._version import __version__
@@ -25,6 +23,7 @@ from listenflow.engine import (
     UtteranceBoundarySession,
     UtteranceDecodePipeline,
     has_voice,
+    validate_input_format,
 )
 from listenflow.base import STTEngineBase
 from listenflow.events import Final, Partial, TranscriptEvent, UtteranceEnd, UtteranceStart
@@ -37,7 +36,6 @@ from listenflow.errors import (
     EngineStateError,
     EnvironmentUnavailableError,
     InferenceError,
-    ModuleNotInstalledError,
     STTError,
 )
 
@@ -60,7 +58,6 @@ __all__ = [
     "InferenceError",
     "MetadataRecord",
     "MetadataValue",
-    "ModuleNotInstalledError",
     "OfflineModelDirectorySource",
     "Partial",
     "PartialMode",
@@ -82,30 +79,5 @@ __all__ = [
     "run_sync",
     "transcribe",
     "transcribe_utterance",
+    "validate_input_format",
 ]
-
-# Add engine modules here when they are published on PyPI.
-_MODULE_DISTRIBUTIONS: dict[str, str] = {
-    "fastest_whisper": "listenflow-fastest-whisper",
-}
-
-
-def __getattr__(name: str) -> object:
-    try:
-        distribution = _MODULE_DISTRIBUTIONS[name]
-    except KeyError:
-        raise AttributeError(name) from None
-
-    module_name = f"{__name__}.{name}"
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name:
-            raise
-        raise ModuleNotInstalledError(
-            f"why={module_name} is unavailable because {distribution} is not installed; "
-            f"what={distribution} provides {module_name}; "
-            f"how=pip install {distribution}"
-        ) from exc
-    globals()[name] = module
-    return module

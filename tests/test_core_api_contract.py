@@ -121,8 +121,49 @@ def test_sync_helpers_are_package_root_exports() -> None:
         assert getattr(listenflow, name) is getattr(sync, name)
 
 
+@pytest.mark.req("SP-LF-108")
+@pytest.mark.req("SP-LF-074")
+def test_package_root_input_format_validator_accepts_supported_formats() -> None:
+    """engine module は root の検証関数で受け付ける入力の形式を確かめられる。"""
+    from listenflow import validate_input_format
+
+    assert "validate_input_format" in listenflow.__all__
+    assert str(inspect.signature(validate_input_format)) == (
+        "(input_format: 'object', *, target: 'str', "
+        "accepted: 'tuple[EngineInputFormat, ...]') -> 'EngineInputFormat'"
+    )
+    accepted = (EngineInputFormat.PCM_S16LE, EngineInputFormat.PCM_F32)
+    for input_format in accepted:
+        assert (
+            validate_input_format(input_format, target="ExampleEngine", accepted=accepted)
+            is input_format
+        )
+
+
+@pytest.mark.req("SP-LF-108")
+@pytest.mark.req("SP-LF-074")
+@pytest.mark.parametrize("input_format", [EngineInputFormat.WAV_PCM_S16LE, "pcm_s16le", None])
+def test_package_root_input_format_validator_keeps_validation_errors(input_format: object) -> None:
+    """受け付けない形式と列挙型でない値は、従来の型と文面の ValueError になる。"""
+    from listenflow import validate_input_format
+
+    with pytest.raises(ValueError) as exc:
+        validate_input_format(
+            input_format,
+            target="ExampleEngine",
+            accepted=(EngineInputFormat.PCM_S16LE, EngineInputFormat.PCM_F32),
+        )
+
+    assert type(exc.value) is ValueError
+    assert str(exc.value) == (
+        f"ExampleEngine input_format {input_format!r} is not supported; "
+        "accepted formats: pcm_s16le, pcm_f32"
+    )
+
+
 @pytest.mark.req("SP-LF-063")
 @pytest.mark.req("SP-LF-103")
+@pytest.mark.req("SP-LF-108")
 def test_package_root_does_not_publish_language_constants_or_validators() -> None:
     """core の公開名は言語の定数や検証の関数を持たない許可集合と一致する。
 
@@ -147,7 +188,6 @@ def test_package_root_does_not_publish_language_constants_or_validators() -> Non
         "InferenceError",
         "MetadataRecord",
         "MetadataValue",
-        "ModuleNotInstalledError",
         "OfflineModelDirectorySource",
         "Partial",
         "PartialMode",
@@ -170,7 +210,6 @@ def test_package_root_does_not_publish_language_constants_or_validators() -> Non
         "events",
         "has_voice",
         "health",
-        "importlib",
         "iterate_async",
         "iterate_sync",
         "run_sync",
@@ -178,6 +217,7 @@ def test_package_root_does_not_publish_language_constants_or_validators() -> Non
         "transcribe",
         "transcribe_utterance",
         "transcription",
+        "validate_input_format",
     }
     public_names = set(listenflow.__all__) | {
         name for name in vars(listenflow) if not name.startswith("_")

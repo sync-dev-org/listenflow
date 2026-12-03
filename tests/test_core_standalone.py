@@ -276,31 +276,44 @@ def test_core_wheel_owns_namespace_root_without_runtime_dependencies(core_wheel:
 
 
 @pytest.mark.req("SP-LF-016")
-@pytest.mark.parametrize("module", ["test_engine", "unknown_engine", "faster_whisper"])
+@pytest.mark.req("SP-LF-107")
+@pytest.mark.parametrize(
+    "module", ["test_engine", "unknown_engine", "faster_whisper", "fastest_whisper"]
+)
 def test_core_only_wheel_preserves_public_imports_without_module_attributes(
     core_python: Path, tmp_path: Path, module: str
 ) -> None:
-    """core だけを導入した利用側は公開 API を読め、表に無い engine module の属性参照は断られる。"""
+    """core の公開 API は読め、未導入の engine module の属性参照は import を試みない。"""
     code = f"""
+import sys
 import listenflow
 from listenflow import Final, OfflineModelDirectorySource, STTEngineBase
 
+class EngineImportGuard:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "listenflow.{module}":
+            raise AssertionError("attribute access attempted to import an engine module")
+
+sys.meta_path.insert(0, EngineImportGuard())
 try:
     getattr(listenflow, {module!r})
 except AttributeError:
     pass
 else:
-    raise AssertionError("unlisted engine module unexpectedly imported")
+    raise AssertionError("engine module attribute unexpectedly available")
 """
     _run(str(core_python), "-I", "-c", code, cwd=tmp_path)
 
 
 @pytest.mark.req("SP-LF-016")
-@pytest.mark.parametrize("module", ["test_engine", "unknown_engine", "faster_whisper"])
+@pytest.mark.req("SP-LF-107")
+@pytest.mark.parametrize(
+    "module", ["test_engine", "unknown_engine", "faster_whisper", "fastest_whisper"]
+)
 def test_core_only_wheel_leaves_missing_module_imports_to_python(
     core_python: Path, tmp_path: Path, module: str
 ) -> None:
-    """表に無い未導入の engine module の明示の import は、その名前を持つ標準の error になる。"""
+    """未導入の engine module の明示の import は、その名前を持つ標準の error になる。"""
     code = f"""
 import listenflow
 try:
@@ -308,7 +321,6 @@ try:
 except ModuleNotFoundError as exc:
     assert type(exc) is ModuleNotFoundError
     assert exc.name == "listenflow.{module}"
-    assert not isinstance(exc, listenflow.ModuleNotInstalledError)
 else:
     raise AssertionError("missing engine module unexpectedly imported")
 """
@@ -317,10 +329,11 @@ else:
 
 @pytest.mark.req("SP-LF-016")
 @pytest.mark.req("SP-LF-009")
+@pytest.mark.req("SP-LF-107")
 def test_installed_engine_module_is_explicitly_importable(
     core_python: Path, tmp_path: Path
 ) -> None:
-    """利用側は、core の表に無い engine module も別の配布物から導入して明示の import で読める。"""
+    """利用側は、別の配布物から導入した engine module を namespace の下で明示的に import できる。"""
     project = tmp_path / "engine-module"
     module_path = project / "src/listenflow/test_engine"
     module_path.mkdir(parents=True)
@@ -356,7 +369,7 @@ try:
 except AttributeError:
     pass
 else:
-    raise AssertionError("unlisted engine module was imported without an explicit import")
+    raise AssertionError("engine module was imported without an explicit import")
 
 import listenflow.test_engine
 from listenflow.test_engine import input_format
@@ -368,59 +381,13 @@ assert input_format is listenflow.EngineInputFormat.PCM_S16LE
 
 
 @pytest.mark.req("SP-LF-016")
-@pytest.mark.parametrize(
-    ("module", "distribution"),
-    [
-        ("fastest_whisper", "listenflow-fastest-whisper"),
-    ],
-)
-def test_core_only_wheel_guides_installation_of_published_engine_modules(
-    core_python: Path, tmp_path: Path, module: str, distribution: str
-) -> None:
-    """core だけを導入した利用側は、公開済みの未導入 engine module の導入先と入れ方を案内される。"""
-    code = f"""
-import listenflow
-
-try:
-    getattr(listenflow, {module!r})
-except listenflow.ModuleNotInstalledError as exc:
-    assert isinstance(exc, listenflow.STTError)
-    assert isinstance(exc, ImportError)
-    assert isinstance(exc.__cause__, ModuleNotFoundError)
-    assert exc.__cause__.name == "listenflow.{module}"
-    guidance = dict(part.split("=", 1) for part in str(exc).split("; "))
-    for field in ("why", "what"):
-        assert {distribution!r} in guidance[field]
-        assert "listenflow.{module}" in guidance[field]
-    assert guidance["how"] == "pip install {distribution}"
-else:
-    raise AssertionError("missing published engine module unexpectedly imported")
-"""
-    _run(str(core_python), "-I", "-c", code, cwd=tmp_path)
-
-
-@pytest.mark.req("SP-LF-016")
-def test_registered_module_distinguishes_missing_module_and_runtime_dependency(
+@pytest.mark.req("SP-LF-107")
+def test_explicit_module_import_preserves_missing_runtime_dependency(
     core_python: Path, tmp_path: Path
 ) -> None:
-    """表に載せた未導入の module は導入先を案内し、導入済みの module の依存の不足は元の error を保つ。"""
+    """導入済みの engine module の依存の不足は、明示の import で元の error として伝わる。"""
     code = """
 import listenflow
-listenflow._MODULE_DISTRIBUTIONS["test_engine"] = "listenflow-test-engine"
-try:
-    listenflow.test_engine
-except ImportError as exc:
-    assert isinstance(exc, listenflow.ModuleNotInstalledError)
-    assert isinstance(exc, listenflow.STTError)
-    assert isinstance(exc.__cause__, ModuleNotFoundError)
-    assert exc.__cause__.name == "listenflow.test_engine"
-    assert str(exc).split("; ") == [
-        "why=listenflow.test_engine is unavailable because listenflow-test-engine is not installed",
-        "what=listenflow-test-engine provides listenflow.test_engine",
-        "how=pip install listenflow-test-engine",
-    ]
-else:
-    raise AssertionError("missing registered engine module unexpectedly imported")
 
 # An installed module whose runtime dependency is absent keeps the original error.
 from pathlib import Path
@@ -429,10 +396,9 @@ module_path.mkdir(parents=True)
 (module_path / "test_engine.py").write_text("import absent_runtime_dependency_for_test\\n")
 listenflow.__path__.append(str(module_path.resolve()))
 try:
-    listenflow.test_engine
+    import listenflow.test_engine
 except ModuleNotFoundError as exc:
     assert exc.name == "absent_runtime_dependency_for_test"
-    assert not isinstance(exc, listenflow.ModuleNotInstalledError)
 else:
     raise AssertionError("missing internal runtime dependency was hidden")
 """

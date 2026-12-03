@@ -119,13 +119,12 @@ class _Engine(lf.STTEngineBase):
         ("EngineClosedError", RuntimeError),
         ("InferenceError", RuntimeError),
         ("EnvironmentUnavailableError", RuntimeError),
-        ("ModuleNotInstalledError", ImportError),
     ],
 )
 def test_errors_support_library_and_standard_exception_handlers(name: str, standard: type) -> None:
-    """六種の error は STTError と意味に合う Python の標準の error を兼ねる。
+    """五種の error は STTError と意味に合う Python の標準の error を兼ねる。
 
-    種類は設定、状態、閉じられたことによる取り消し、実行時の失敗、環境の不足、module の不足。
+    種類は設定、状態、閉じられたことによる取り消し、実行時の失敗、環境の不足。
     """
     error = getattr(lf, name)("failure")
     assert isinstance(error, lf.STTError)
@@ -133,6 +132,28 @@ def test_errors_support_library_and_standard_exception_handlers(name: str, stand
     assert name in lf.__all__
     if name == "EngineClosedError":
         assert isinstance(error, lf.EngineStateError)
+
+
+@pytest.mark.req("SP-LF-057")
+@pytest.mark.req("SP-LF-107")
+def test_core_error_types_cover_only_engine_failure_categories() -> None:
+    """core の error の型は、基底の STTError と engine の失敗を表す五種になる。"""
+    from listenflow import errors
+
+    error_names = {
+        name
+        for name, value in vars(errors).items()
+        if isinstance(value, type) and issubclass(value, lf.STTError)
+    }
+
+    assert error_names == {
+        "STTError",
+        "ConfigurationError",
+        "EngineStateError",
+        "EngineClosedError",
+        "InferenceError",
+        "EnvironmentUnavailableError",
+    }
 
 
 @pytest.mark.req("SP-LF-056")

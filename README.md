@@ -251,11 +251,9 @@ All engine errors inherit from `STTError` and also support the corresponding sta
 | `EngineClosedError` | `EngineStateError` | An operation on a closed engine or cancelled by engine closure. |
 | `InferenceError` | `RuntimeError` | Runtime failure. |
 | `EnvironmentUnavailableError` | `RuntimeError` | Missing native components, libraries, or devices. |
-| `ModuleNotInstalledError` | `ImportError` | Attribute access to a missing module listed in the core's module table; includes installation guidance. |
 
-The core's module table contains only engine modules published on PyPI.
-Import an installed module outside that table explicitly with `import listenflow.<name>`.
-Before that import, accessing an unlisted module as `listenflow.<name>` raises `AttributeError`.
+Import an installed engine module explicitly with `import listenflow.<name>`.
+Before that import, accessing the module as `listenflow.<name>` raises `AttributeError`.
 If the module is missing, the explicit import raises Python's standard `ModuleNotFoundError`,
 whose `name` identifies the missing module.
 
@@ -279,6 +277,12 @@ The module owns its recognition runtime, configuration, and supported platforms 
 Call the parent's `_mark_progress()` after processing a PCM chunk or completing an utterance decode.
 Map native and upstream errors into the appropriate `STTError` subclass and chain the original
 exception as the cause. A hook that cannot interrupt native inference must wait for it to finish.
+
+Import core helpers from the package root. Use `from listenflow import validate_input_format`
+to validate an engine's `input_format` against an `accepted` tuple of `EngineInputFormat` members,
+with the engine's name as `target`. The function returns an accepted member unchanged. An unsupported
+format or a value that is not an `EngineInputFormat` raises `ValueError` naming the target and
+accepted formats.
 
 For an engine that decodes complete utterances, use `UtteranceDecodePipeline` to share audio
 segmentation and transcript event handling. Pass `on_progress=self._mark_progress` from the engine's
@@ -379,6 +383,6 @@ uv lock --check
 uv run pytest
 uv run ruff check
 uv run ruff format --check
-uv build
+uv build --wheel
 uv run --group docs mkdocs build --strict
 ```

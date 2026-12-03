@@ -23,7 +23,3 @@ class InferenceError(STTError, RuntimeError):
 
 class EnvironmentUnavailableError(STTError, RuntimeError):
     """The environment lacks a runtime component or device the engine needs."""
-
-
-class ModuleNotInstalledError(STTError, ImportError):
-    """The requested engine module is not installed."""
