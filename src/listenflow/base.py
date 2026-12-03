@@ -240,9 +240,8 @@ class STTEngineBase(ABC):
                 del stream
 
     async def aclose(self) -> None:
-        """Cancel operations, wait for their cleanup, and release resources once."""
-        first = self._close_task is None
-        if first:
+        """Cancel operations, wait for cleanup, and retry release after failure."""
+        if self._close_task is None or (self._close_task.done() and self._loaded):
             self._close_task = asyncio.create_task(self._close())
         task = self._close_task
         assert task is not None
@@ -251,9 +250,6 @@ class STTEngineBase(ABC):
         except asyncio.CancelledError:
             await _finish(task)
             raise
-        except BaseException:
-            if first:
-                raise
 
     async def _close(self) -> None:
         operations = tuple(self._operations)
@@ -261,11 +257,11 @@ class STTEngineBase(ABC):
             _cancel(task)
         await asyncio.gather(*operations, return_exceptions=True)
         if self._loaded:
-            self._loaded = False
             try:
                 await self._release()
             except Exception as error:
                 raise InferenceError("engine resource release failed") from error
+            self._loaded = False
 
     async def __aenter__(self) -> Self:
         await self.prepare()

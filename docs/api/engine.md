@@ -10,8 +10,11 @@ and chooses readiness, recovery, and timeout policy.
 `prepare()` loads and trials the model, retries after failure, and does nothing after success.
 Recognition starts on the first read; a concurrent stream raises `EngineStateError`. Model
 operations wait in arrival order. `aclose()` cancels active and waiting operations, waits for native
-cleanup, and releases resources once. A closed engine cannot be reused. `async with` prepares on
-entry and closes on exit, including exceptional exit.
+cleanup, and releases resources. Overlapping close calls share one release attempt. If release
+fails, each waiting call raises `InferenceError` chained to the original error, and the next
+`aclose()` retries release. After resources have been released, further closes do nothing and
+finish normally. A closed engine cannot be reused. `async with` prepares on entry and closes on
+exit, including exceptional exit.
 
 Close a stream explicitly with its `aclose()` or `contextlib.aclosing` when stopping early.
 Consumer cancellation remains `asyncio.CancelledError`; engine closure produces `EngineClosedError`.
@@ -77,7 +80,8 @@ constructors continue to work unchanged. Declare support only after the hook imp
 
 Engine errors inherit from `STTError` and the meaning's standard Python error. `EngineClosedError`
 is an `EngineStateError`. Native errors are chained as causes. Release failure is an `InferenceError`
-reported only by the first `aclose()`. Standalone helpers keep their standard validation errors.
+reported by each `aclose()` waiting for that release attempt. Standalone helpers keep their standard
+validation errors.
 
 ::: listenflow.errors
     options:

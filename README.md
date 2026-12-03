@@ -231,10 +231,11 @@ starts on the first event read. A second stream started during recognition or it
 `EngineStateError` without disturbing the first stream.
 
 `aclose()` cancels active and waiting operations, waits for native work to finish, then releases
-resources once. The closed engine cannot be prepared or used for recognition again. Repeated
-`aclose()` calls finish normally; overlapping calls wait for resource release. If release fails,
-only the first call raises `InferenceError` with the original failure as its cause. Capabilities
-and health remain readable after closure.
+resources. The closed engine cannot be prepared or used for recognition again. Overlapping
+`aclose()` calls share one release attempt. If release fails, each waiting call raises
+`InferenceError` with the original failure as its cause, and the next `aclose()` retries release.
+After resources have been released, further `aclose()` calls do nothing and finish normally.
+Capabilities and health remain readable after closure, including after a failed release.
 
 When stopping before the end of a stream, explicitly await the iterator's `aclose()` or use
 `contextlib.aclosing`. Consumer cancellation and early closure deliver cancellation to inference

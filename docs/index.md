@@ -150,11 +150,13 @@ Model operations wait in arrival order; callers can cancel a waiting operation. 
 on the first event read. Concurrent streams are rejected with `EngineStateError`, including while
 the first stream is cleaning up.
 
-`aclose()` cancels active and waiting work, waits for native cleanup, and releases resources once.
-Overlapping close calls wait for release. Only the first close reports a release failure, as
-`InferenceError` chained to the original error. Further closes finish normally. A closed engine
-cannot be reused, but its capabilities and health remain readable. Use `async with` for preparation
-and closure, and `contextlib.aclosing` or the iterator's `aclose()` when stopping a stream early.
+`aclose()` cancels active and waiting work, waits for native cleanup, and releases resources.
+Overlapping close calls share one release attempt. If release fails, each waiting call raises
+`InferenceError` chained to the original error, and the next `aclose()` retries release. After
+resources have been released, further closes do nothing and finish normally. A closed engine
+cannot be reused, including after a failed release, but its capabilities and health remain readable.
+Use `async with` for preparation and closure, and `contextlib.aclosing` or the iterator's `aclose()`
+when stopping a stream early.
 Consumer cancellation stays `asyncio.CancelledError`; engine closure cancels operations with
 `EngineClosedError`. Timeouts are supplied by the caller.
 
@@ -175,7 +177,9 @@ Subclass `STTEngineBase` in a separate distribution that depends on `listenflow`
 
 - `capabilities` returns the static `EngineCapabilities` declaration.
 - `async _load()` loads resources and runs trial inference; an unsuccessful load cleans up its own resources.
-- `async _release()` returns resources from a successful load.
+- `async _release()` returns resources from a successful load. If it raises an exception, the core
+  calls it again on the next `aclose()`. Keep any resources that could not be returned in a state
+  where the next call can retry their release.
 - `_recognize(pcm_chunks)` returns an asynchronous iterator of `TranscriptEvent` values.
 - `_health_details()` returns a mapping of recognition fields; it must omit the three common fields and defaults to an empty mapping.
 

@@ -438,26 +438,104 @@ async def test_close_finishes_a_stream_paused_between_event_reads() -> None:
 
 
 @pytest.mark.req("SP-LF-053")
+async def test_close_retries_failed_release_while_the_engine_remains_closed() -> None:
+    """資源を返すことに失敗した aclose() は error で知らせ、次の呼び出しは返却をやり直す。
+
+    解放に失敗した後も engine は使い捨てとし、資源を返した後の aclose() は何もしない。
+    """
+    engine = _Engine()
+    await engine.prepare()
+    for attempt in range(1, 3):
+        original = OSError(f"release attempt {attempt} failed")
+        engine.release_failure = original
+        with pytest.raises(lf.InferenceError) as caught:
+            await engine.aclose()
+        assert caught.value.__cause__ is original
+        assert engine.releases == attempt
+        assert engine.health().state == lf.EngineState.CLOSED
+        assert not engine.health().busy
+        with pytest.raises(lf.EngineClosedError):
+            await engine.prepare()
+        with pytest.raises(lf.EngineClosedError):
+            await anext(engine.stream(_pcm()))
+        assert engine.loads == 1
+        assert engine.recognitions == 0
+
+    engine.release_failure = None
+    await engine.aclose()
+    assert engine.releases == 3
+    await engine.aclose()
+    assert engine.releases == 3
+    assert engine.health().state == lf.EngineState.CLOSED
+
+
+@pytest.mark.req("SP-LF-053")
 @pytest.mark.req("SP-LF-057")
-async def test_overlapping_close_calls_wait_for_release_and_only_the_first_reports_failure() -> (
-    None
-):
-    """重なる閉じる操作は返却を待ち、返却の失敗を最初の呼び出しだけが原因をつないで返す。"""
+async def test_overlapping_close_calls_share_each_release_attempt_and_report_failure() -> None:
+    """重なる aclose() は一つの返却を共有し、失敗を両方の呼び出しへ原因をつないで返す。
+
+    失敗の後に重なる aclose() も一つの返却を共有し、資源を返した後は何もしない。
+    """
     engine = _Engine()
     await engine.prepare()
     original = OSError("release failed")
     engine.release_failure = original
+    for attempt in range(1, 3):
+        engine.release_started.clear()
+        engine.release_gate.clear()
+        callers = [asyncio.create_task(engine.aclose())]
+        try:
+            await asyncio.wait_for(engine.release_started.wait(), timeout=0.5)
+            callers.append(asyncio.create_task(engine.aclose()))
+            await asyncio.sleep(0)
+            assert all(not caller.done() for caller in callers)
+            assert engine.releases == attempt
+            engine.release_gate.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(*callers, return_exceptions=True), timeout=0.5
+            )
+            if attempt == 1:
+                assert all(isinstance(result, lf.InferenceError) for result in results)
+                assert all(result.__cause__ is original for result in results)
+                engine.release_failure = None
+            else:
+                assert results == [None, None]
+        finally:
+            engine.release_gate.set()
+            await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=0.5)
+
+    await engine.aclose()
+    assert engine.releases == 2
+    assert engine.health().state == lf.EngineState.CLOSED
+
+
+@pytest.mark.req("SP-LF-053")
+async def test_cancelling_a_close_caller_waits_for_the_shared_release_to_finish() -> None:
+    """aclose() の呼び出しを重ねて取り消しても、共有する返却を終えてから取り消しを返す。"""
+    engine = _Engine()
+    await engine.prepare()
     engine.release_gate.clear()
-    first = asyncio.create_task(engine.aclose())
-    await engine.release_started.wait()
-    second = asyncio.create_task(engine.aclose())
-    await asyncio.sleep(0)
-    assert not second.done()
-    engine.release_gate.set()
-    with pytest.raises(lf.InferenceError) as caught:
-        await first
-    assert caught.value.__cause__ is original
-    await second
+    callers = [asyncio.create_task(engine.aclose())]
+    try:
+        await asyncio.wait_for(engine.release_started.wait(), timeout=0.5)
+        callers.append(asyncio.create_task(engine.aclose()))
+        await asyncio.sleep(0)
+        callers[0].cancel()
+        await asyncio.sleep(0)
+        callers[0].cancel()
+        await asyncio.sleep(0)
+        assert all(not caller.done() for caller in callers)
+        assert engine.releases == 1
+        engine.release_gate.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(*callers, return_exceptions=True), timeout=0.5
+        )
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert results[1] is None
+    finally:
+        engine.release_gate.set()
+        await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=0.5)
+
     await engine.aclose()
     assert engine.releases == 1
     assert engine.health().state == lf.EngineState.CLOSED
