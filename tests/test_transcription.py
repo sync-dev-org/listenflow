@@ -15,7 +15,7 @@ class _Engine(lf.STTEngineBase):
         events: list[lf.TranscriptEvent],
         *,
         input_format: lf.EngineInputFormat = lf.EngineInputFormat.PCM_S16LE,
-        error: lf.STTError | None = None,
+        error: Exception | None = None,
     ) -> None:
         super().__init__()
         self.events = events
@@ -144,21 +144,26 @@ async def test_transcribe_returns_an_empty_list_without_final_text(
 
 
 @pytest.mark.req("SP-LF-058")
-@pytest.mark.parametrize("error_type", [lf.InferenceError, lf.ConfigurationError])
-async def test_transcribe_propagates_the_original_stream_error(
-    error_type: type[lf.STTError],
+@pytest.mark.parametrize("error_type", [lf.InferenceError, lf.ConfigurationError, OSError])
+async def test_transcribe_propagates_the_stream_error_and_its_cause(
+    error_type: type[Exception],
 ) -> None:
-    """認識が途中で失敗すると、一括の呼び出しは同じ error と原因を送出する。"""
+    """認識が途中で失敗すると、一括の呼び出しは stream() が返す error と原因を伝える。"""
     cause = RuntimeError("upstream failure")
     error = error_type("recognition failed")
     error.__cause__ = cause
     engine = _Engine([lf.Final(1, 0.1, "before failure")], error=error)
     async with engine:
-        with pytest.raises(error_type) as caught:
+        expected_type = error_type if isinstance(error, lf.STTError) else lf.InferenceError
+        with pytest.raises(expected_type) as caught:
             await lf.transcribe(engine, b"\x00\x00")
 
-        assert caught.value is error
-        assert caught.value.__cause__ is cause
+        if isinstance(error, lf.STTError):
+            assert caught.value is error
+            assert caught.value.__cause__ is cause
+        else:
+            assert caught.value.__cause__ is error
+            assert error.__cause__ is cause
         assert engine.closures == 0
         assert not engine.health().busy
 

@@ -18,9 +18,18 @@ from listenflow.errors import (
     EngineClosedError,
     EngineStateError,
     InferenceError,
+    STTError,
 )
 from listenflow.events import TranscriptEvent
 from listenflow.health import EngineState, HealthSnapshot
+
+
+def _engine_error(error: Exception, message: str) -> STTError:
+    if isinstance(error, STTError):
+        return error
+    failure = InferenceError(message)
+    failure.__cause__ = error
+    return failure
 
 
 class STTEngineBase(ABC):
@@ -109,7 +118,7 @@ class STTEngineBase(ABC):
         except Exception as error:
             if self._closing:
                 raise EngineClosedError("engine closed while preparing") from error
-            raise
+            raise _engine_error(error, "engine preparation failed")
         finally:
             # A failed task retains this frame through the exception traceback.
             del task
@@ -174,18 +183,25 @@ class STTEngineBase(ABC):
             if overlap is not None:
                 _cancel(overlap)
 
-    async def _validated_pcm(self, pcm_chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    async def _validated_pcm(
+        self, pcm_chunks: AsyncIterator[bytes], input_errors: list[Exception]
+    ) -> AsyncIterator[bytes]:
         input_format = self.capabilities.input_format
-        async for chunk in pcm_chunks:
-            if input_format in (EngineInputFormat.PCM_S16LE, EngineInputFormat.PCM_F32):
-                try:
-                    validate_pcm_chunk(chunk, input_format=input_format)
-                except ValueError as error:
-                    raise ConfigurationError(str(error)) from error
-            yield chunk
+        try:
+            async for chunk in pcm_chunks:
+                if input_format in (EngineInputFormat.PCM_S16LE, EngineInputFormat.PCM_F32):
+                    try:
+                        validate_pcm_chunk(chunk, input_format=input_format)
+                    except ValueError as error:
+                        raise ConfigurationError(str(error)) from error
+                yield chunk
+        except Exception as error:
+            # Let the hook see the original input error and track it if it propagates.
+            input_errors.append(error)
+            raise
 
     async def _run_stream(self, stream: _EngineStream) -> None:
-        iterator: AsyncIterator[TranscriptEvent] | None = None
+        input_errors: list[Exception] = []
         acquired = False
         recognizing = False
         try:
@@ -204,40 +220,45 @@ class STTEngineBase(ABC):
                 raise ConfigurationError("engine does not declare single_utterance support")
             self._stream_started.set()
             recognizing = True
-            pcm_chunks = self._validated_pcm(stream._pcm_chunks)
+            pcm_chunks = self._validated_pcm(stream._pcm_chunks, input_errors)
             iterator = aiter(
                 self._recognize(pcm_chunks)
                 if stream._segmentation is Segmentation.AUTO
                 else self._recognize(pcm_chunks, segmentation=stream._segmentation)
             )
-            while True:
-                request = await stream._requests.get()
-                try:
-                    event = await anext(iterator)
-                except StopAsyncIteration:
+            try:
+                while True:
+                    request = await stream._requests.get()
+                    try:
+                        event = await anext(iterator)
+                    except StopAsyncIteration:
+                        self._check_open()
+                        break
                     self._check_open()
-                    break
-                self._check_open()
-                if stream._closed:
-                    break
-                if not request.done():
-                    request.set_result(event)
+                    if stream._closed:
+                        break
+                    if not request.done():
+                        request.set_result(event)
+            finally:
+                if hasattr(iterator, "aclose"):
+                    await iterator.aclose()
         except asyncio.CancelledError:
             if self._closing:
                 raise EngineClosedError("engine closed during recognition") from None
             raise
+        except Exception as error:
+            if not recognizing or (input_errors and error is input_errors[0]):
+                raise
+            raise _engine_error(error, "engine recognition failed")
         finally:
-            try:
-                if iterator is not None and hasattr(iterator, "aclose"):
-                    await iterator.aclose()
-            finally:
-                if recognizing:
-                    self._stream_started.clear()
-                if acquired:
-                    self._model_lock.release()
-                # Do not let an exception traceback lead back to its task or Future.
-                request = None
-                del stream
+            if recognizing:
+                self._stream_started.clear()
+            if acquired:
+                self._model_lock.release()
+            # Do not let an exception traceback lead back to itself, its task, or Future.
+            input_errors.clear()
+            request = None
+            del stream
 
     async def aclose(self) -> None:
         """Cancel operations, wait for cleanup, and retry release after failure."""
@@ -260,7 +281,7 @@ class STTEngineBase(ABC):
             try:
                 await self._release()
             except Exception as error:
-                raise InferenceError("engine resource release failed") from error
+                raise _engine_error(error, "engine resource release failed")
             self._loaded = False
 
     async def __aenter__(self) -> Self:
@@ -347,7 +368,7 @@ class _EngineStream(AsyncIterator[TranscriptEvent]):
             closed.__cause__ = error
             error = closed
         if self._pending is not None and not self._pending.done():
-            self._pending.set_exception(error or StopAsyncIteration())
+            self._pending.set_exception(error if error is not None else StopAsyncIteration())
 
     async def aclose(self) -> None:
         self._closed = True

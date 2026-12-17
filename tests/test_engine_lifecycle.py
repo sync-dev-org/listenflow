@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator
 from dataclasses import FrozenInstanceError
 
@@ -31,8 +32,9 @@ async def _pcm(*chunks: bytes) -> AsyncIterator[bytes]:
 
 
 class _Engine(lf.STTEngineBase):
-    def __init__(self) -> None:
+    def __init__(self, **capability_overrides: object) -> None:
         super().__init__()
+        self._capabilities = _capabilities(**capability_overrides)
         self.loaded = asyncio.Event()
         self.load_gate = asyncio.Event()
         self.load_gate.set()
@@ -59,7 +61,7 @@ class _Engine(lf.STTEngineBase):
 
     @property
     def capabilities(self) -> lf.EngineCapabilities:
-        return _capabilities()
+        return self._capabilities
 
     async def _load(self) -> None:
         self.loads += 1
@@ -187,6 +189,49 @@ def test_capability_construction_keeps_standard_validation_errors(overrides: dic
         _capabilities(**overrides)
 
 
+@pytest.mark.req("SP-LF-054")
+def test_model_concurrency_defaults_to_one() -> None:
+    """engine が同時に進める数を申告しない時は、能力の欄に整数の 1 が入る。"""
+    limit = _capabilities().max_concurrency
+    assert type(limit) is int
+    assert limit == 1
+
+
+@pytest.mark.req("SP-LF-056")
+def test_model_concurrency_is_a_keyword_and_immutable() -> None:
+    """engine は同時に進める数を名前付きで申告し、構築後はその値を変えられない。"""
+    profile = _capabilities(max_concurrency=2)
+    assert type(profile.max_concurrency) is int
+    assert profile.max_concurrency == 2
+    assert (
+        inspect.signature(lf.EngineCapabilities).parameters["max_concurrency"].kind
+        is inspect.Parameter.KEYWORD_ONLY
+    )
+    with pytest.raises(FrozenInstanceError):
+        profile.max_concurrency = 3
+
+
+@pytest.mark.req("SP-LF-056")
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (1.0, TypeError),
+        ("2", TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_invalid_model_concurrency_is_rejected_at_construction(
+    value: object, error: type[Exception]
+) -> None:
+    """同時に進める数の申告は、型が違う場合と整数が 1 未満の場合を区別して断る。"""
+    with pytest.raises(error, match="max_concurrency") as caught:
+        _capabilities(max_concurrency=value)
+    assert "unexpected keyword" not in str(caught.value)
+
+
 @pytest.mark.req("SP-LF-052")
 async def test_prepare_loads_once_after_success_and_retries_after_failure() -> None:
     """prepare() は環境の不足を失敗で知らせ、成功後の二度目は読み込みを繰り返さない。
@@ -215,6 +260,25 @@ async def test_prepare_loads_once_after_success_and_retries_after_failure() -> N
         await failed_engine.prepare()
     await failed_engine.aclose()
     assert failed_engine.releases == 0
+
+
+@pytest.mark.req("SP-LF-052")
+@pytest.mark.req("SP-LF-057")
+async def test_prepare_reports_unmapped_load_failure_with_its_cause() -> None:
+    """準備中の未変換の読み込み失敗は、元の例外を原因とする実行時の error で伝わる。"""
+    engine = _Engine()
+    failure = OSError("model load failed")
+    engine.load_failure = failure
+    try:
+        with pytest.raises(lf.InferenceError) as caught:
+            await engine.prepare()
+        assert caught.value.__cause__ is failure
+        assert engine.health().state == lf.EngineState.UNPREPARED
+        engine.load_failure = None
+        await engine.prepare()
+        assert engine.health().state == lf.EngineState.READY
+    finally:
+        await engine.aclose()
 
 
 @pytest.mark.req("SP-LF-052")
@@ -302,9 +366,12 @@ async def test_operations_arriving_together_keep_their_order_behind_loading() ->
 
 
 @pytest.mark.req("SP-LF-054")
-async def test_streams_waiting_behind_loading_reject_overlap_when_the_first_starts() -> None:
-    """読み込みの後ろで待つ二本の stream は先頭だけを始め、後続を状態の誤りで断る。"""
-    engine = _Engine()
+@pytest.mark.parametrize("overrides", [{}, {"max_concurrency": 2}], ids=["default", "two"])
+async def test_streams_waiting_behind_loading_reject_overlap_when_the_first_starts(
+    overrides: dict[str, object],
+) -> None:
+    """同時に進める数にかかわらず、認識は用意を待ち、先行する認識があれば断る。"""
+    engine = _Engine(**overrides)
     engine.load_gate.clear()
     loading = asyncio.create_task(engine.prepare())
     await engine.loaded.wait()
@@ -314,14 +381,22 @@ async def test_streams_waiting_behind_loading_reject_overlap_when_the_first_star
     await asyncio.sleep(0)
     read_second = asyncio.create_task(anext(second))
     await asyncio.sleep(0)
+    assert not read_first.done()
+    assert not read_second.done()
+    assert engine.recognitions == 0
     engine.load_gate.set()
     await loading
-    assert await read_first == lf.UtteranceStart(1, 0.0)
-    with pytest.raises(lf.EngineStateError):
-        await read_second
-    assert engine.recognitions == 1
-    await first.aclose()
-    await engine.aclose()
+    try:
+        async with asyncio.timeout(0.5):
+            assert await read_first == lf.UtteranceStart(1, 0.0)
+            with pytest.raises(lf.EngineStateError):
+                await read_second
+            with pytest.raises(lf.EngineStateError):
+                await anext(engine.stream(_pcm()))
+        assert engine.recognitions == 1
+    finally:
+        await first.aclose()
+        await engine.aclose()
 
 
 @pytest.mark.req("SP-LF-053")
@@ -471,14 +546,17 @@ async def test_close_retries_failed_release_while_the_engine_remains_closed() ->
 
 @pytest.mark.req("SP-LF-053")
 @pytest.mark.req("SP-LF-057")
-async def test_overlapping_close_calls_share_each_release_attempt_and_report_failure() -> None:
-    """重なる aclose() は一つの返却を共有し、失敗を両方の呼び出しへ原因をつないで返す。
+@pytest.mark.parametrize("error_type", [OSError, lf.EnvironmentUnavailableError])
+async def test_overlapping_close_calls_share_each_release_attempt_and_report_failure(
+    error_type: type[Exception],
+) -> None:
+    """重なる aclose() は一つの返却と同じ error を共有し、未変換の失敗だけを包む。
 
     失敗の後に重なる aclose() も一つの返却を共有し、資源を返した後は何もしない。
     """
     engine = _Engine()
     await engine.prepare()
-    original = OSError("release failed")
+    original = error_type("release failed")
     engine.release_failure = original
     for attempt in range(1, 3):
         engine.release_started.clear()
@@ -495,8 +573,13 @@ async def test_overlapping_close_calls_share_each_release_attempt_and_report_fai
                 asyncio.gather(*callers, return_exceptions=True), timeout=0.5
             )
             if attempt == 1:
-                assert all(isinstance(result, lf.InferenceError) for result in results)
-                assert all(result.__cause__ is original for result in results)
+                failure, other = results
+                assert failure is other
+                if isinstance(original, lf.STTError):
+                    assert failure is original
+                else:
+                    assert isinstance(failure, lf.InferenceError)
+                    assert failure.__cause__ is original
                 engine.release_failure = None
             else:
                 assert results == [None, None]
@@ -643,6 +726,52 @@ async def test_engine_rejects_incomplete_pcm_samples_with_configuration_error() 
     assert isinstance(caught.value.__cause__, ValueError)
     assert engine.processed == 0
     await engine.aclose()
+
+
+@pytest.mark.req("SP-LF-057")
+@pytest.mark.req("SP-LF-058")
+@pytest.mark.parametrize("replace_failure", [False, True], ids=["pcm-error", "recognition-error"])
+async def test_stream_distinguishes_pcm_iterator_failure_from_recognition_failure(
+    replace_failure: bool,
+) -> None:
+    """stream() は PCM 自体の例外をそのまま返し、認識側が送出した別の例外は包む。"""
+
+    class FalseyOSError(OSError):
+        def __bool__(self) -> bool:
+            return False
+
+    pcm_failure = FalseyOSError("PCM source lost")
+    recognition_failure = FalseyOSError("recognizer could not recover")
+
+    async def failing_pcm() -> AsyncIterator[bytes]:
+        yield b"\x00\x00"
+        raise pcm_failure
+
+    class ReadingEngine(_Engine):
+        async def _recognize(
+            self, pcm_chunks: AsyncIterator[bytes]
+        ) -> AsyncIterator[lf.TranscriptEvent]:
+            try:
+                async for event in super()._recognize(pcm_chunks):
+                    yield event
+            except OSError as error:
+                assert error is pcm_failure
+                if replace_failure:
+                    raise recognition_failure from error
+                raise
+
+    async with ReadingEngine() as engine:
+        if replace_failure:
+            with pytest.raises(lf.InferenceError) as caught:
+                await anext(engine.stream(failing_pcm()))
+            assert caught.value.__cause__ is recognition_failure
+            assert recognition_failure.__cause__ is pcm_failure
+        else:
+            with pytest.raises(OSError) as caught:
+                await anext(engine.stream(failing_pcm()))
+            assert caught.value is pcm_failure
+        assert engine.processed == 1
+        assert not engine.health().busy
 
 
 @pytest.mark.req("SP-LF-052")

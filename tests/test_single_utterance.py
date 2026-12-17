@@ -227,10 +227,14 @@ async def test_single_utterance_waits_for_end_of_input_before_decode() -> None:
 
 
 @pytest.mark.req("SP-LF-058")
-async def test_single_utterance_propagates_decode_failure_and_allows_reuse() -> None:
-    """一発話の文字起こしの失敗は元の error と原因を返し、後の呼び出しを妨げない。"""
-    error = lf.InferenceError("decode failed")
-    error.__cause__ = RuntimeError("native failure")
+@pytest.mark.parametrize("error_type", [lf.InferenceError, OSError])
+async def test_single_utterance_propagates_decode_failure_and_allows_reuse(
+    error_type: type[Exception],
+) -> None:
+    """一発話の文字起こしは認識の error と原因を伝え、後の呼び出しを妨げない。"""
+    error = error_type("decode failed")
+    cause = RuntimeError("native failure")
+    error.__cause__ = cause
 
     class FailingEngine(_Engine):
         async def _decode(self, utterance):
@@ -242,8 +246,12 @@ async def test_single_utterance_propagates_decode_failure_and_allows_reuse() -> 
     async with FailingEngine() as engine:
         with pytest.raises(lf.InferenceError) as caught:
             await lf.transcribe_utterance(engine, b"\0\0" * 1600)
-        assert caught.value is error
-        assert caught.value.__cause__ is error.__cause__
+        if isinstance(error, lf.STTError):
+            assert caught.value is error
+            assert caught.value.__cause__ is cause
+        else:
+            assert caught.value.__cause__ is error
+            assert error.__cause__ is cause
         assert not engine.health().busy
         assert engine.health().pending_decode_utterances == 0
         assert await lf.transcribe_utterance(engine, b"\0\0" * 1600) == [

@@ -9,10 +9,10 @@ and chooses readiness, recovery, and timeout policy.
 
 `prepare()` loads and trials the model, retries after failure, and does nothing after success.
 Recognition starts on the first read; a concurrent stream raises `EngineStateError`. Model
-operations wait in arrival order. `aclose()` cancels active and waiting operations, waits for native
+operations beyond the declared `max_concurrency` wait in arrival order, and preparation runs
+exclusively. `aclose()` cancels active and waiting operations, waits for native
 cleanup, and releases resources. Overlapping close calls share one release attempt. If release
-fails, each waiting call raises `InferenceError` chained to the original error, and the next
-`aclose()` retries release. After resources have been released, further closes do nothing and
+fails, each waiting call receives the same error, and the next `aclose()` retries release. After resources have been released, further closes do nothing and
 finish normally. A closed engine cannot be reused. `async with` prepares on entry and closes on
 exit, including exceptional exit.
 
@@ -79,9 +79,11 @@ constructors continue to work unchanged. Declare support only after the hook imp
 ## Errors
 
 Engine errors inherit from `STTError` and the meaning's standard Python error. `EngineClosedError`
-is an `EngineStateError`. Native errors are chained as causes. Release failure is an `InferenceError`
-reported by each `aclose()` waiting for that release attempt. Standalone helpers keep their standard
-validation errors.
+is an `EngineStateError`. An `STTError` raised by a module's load, recognition, or release hook
+propagates unchanged; any other `Exception` from those hooks becomes an `InferenceError` with the
+original exception as `__cause__`. An exception raised by the caller's own PCM iterator propagates
+unchanged. A release failure is reported by each `aclose()` waiting for that release attempt.
+Standalone helpers keep their standard validation errors.
 
 ::: listenflow.errors
     options:
@@ -95,6 +97,10 @@ argument and makes no language declaration. `auto_language` states whether `None
 detection. The declaration also keeps the recognition transport, input format, partial mode,
 finalization modes, timestamp detail, and diarization fields. `single_utterance` is a boolean,
 defaults to `False`, and states whether the engine supports `Segmentation.SINGLE`.
+`max_concurrency` is a keyword-only positive integer, defaults to `1`, and states how many model
+operations may run at once on one engine. A boolean or a non-integer raises `TypeError` and a
+value below 1 raises `ValueError`. Because preparation is exclusive and recognition runs one
+stream at a time, listenflow behaves the same for every value.
 
 ::: listenflow.engine.EngineCapabilities
 

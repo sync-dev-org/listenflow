@@ -132,6 +132,9 @@ See the [transcript event API](api/events.md).
 transport, input format, provisional output mode, finalization modes, timestamp detail, and speaker
 labeling. Its values are immutable and readable before preparation and after closure.
 `single_utterance` declares support for `Segmentation.SINGLE` and defaults to `False`.
+`max_concurrency` declares how many model operations may run at once on one engine. It accepts
+positive integers other than booleans and defaults to `1`. Preparation runs exclusively and
+recognition runs one stream at a time, so listenflow behaves the same for every value.
 
 `HealthSnapshot` reports `state` (`EngineState.UNPREPARED`, `READY`, or `CLOSED`), `busy`, and
 `last_progress_monotonic_s`. Loading or a failed preparation remains `UNPREPARED`. Closing starts
@@ -146,13 +149,14 @@ See the [engine and health API](api/engine.md).
 ## Operation lifetime and errors
 
 `prepare()` loads and trials the model once after success and can be retried after failure.
-Model operations wait in arrival order; callers can cancel a waiting operation. Recognition starts
+Model operations beyond the declared `max_concurrency` wait in arrival order; callers can cancel a
+waiting operation. Preparation runs exclusively, so recognition waits for it. Recognition starts
 on the first event read. Concurrent streams are rejected with `EngineStateError`, including while
 the first stream is cleaning up.
 
 `aclose()` cancels active and waiting work, waits for native cleanup, and releases resources.
-Overlapping close calls share one release attempt. If release fails, each waiting call raises
-`InferenceError` chained to the original error, and the next `aclose()` retries release. After
+Overlapping close calls share one release attempt. If release fails, each waiting call receives
+the same error, and the next `aclose()` retries release. After
 resources have been released, further closes do nothing and finish normally. A closed engine
 cannot be reused, including after a failed release, but its capabilities and health remain readable.
 Use `async with` for preparation and closure, and `contextlib.aclosing` or the iterator's `aclose()`
@@ -163,6 +167,9 @@ Consumer cancellation stays `asyncio.CancelledError`; engine closure cancels ope
 `STTError` is the base for `ConfigurationError` (`ValueError`), `EngineStateError` (`RuntimeError`),
 `EngineClosedError` (an `EngineStateError`), `InferenceError` (`RuntimeError`),
 and `EnvironmentUnavailableError` (`RuntimeError`). Environment problems are reported during preparation.
+When a module's load, recognition, or release hook raises an `STTError`, the core propagates that
+same exception; it wraps any other `Exception` from those hooks in `InferenceError` with the original
+exception as `__cause__`. An exception raised by the caller's own PCM iterator propagates unchanged.
 
 Import an installed engine module explicitly with `import listenflow.<name>`.
 Before that import, accessing the module as `listenflow.<name>` raises `AttributeError`.

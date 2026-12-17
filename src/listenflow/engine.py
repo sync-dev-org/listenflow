@@ -286,6 +286,7 @@ class EngineCapabilities:
     languages: frozenset[str]
     auto_language: bool
     single_utterance: bool = False
+    max_concurrency: int = field(default=1, kw_only=True)
 
     def __post_init__(self) -> None:
         finalization = frozenset(self.finalization)
@@ -300,6 +301,10 @@ class EngineCapabilities:
             raise TypeError("auto_language must be bool")
         if type(self.single_utterance) is not bool:
             raise TypeError("single_utterance must be bool")
+        if isinstance(self.max_concurrency, bool) or not isinstance(self.max_concurrency, int):
+            raise TypeError("max_concurrency must be an int")
+        if self.max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         expected_types = {
             "transport": EngineTransport,
             "input_format": EngineInputFormat,

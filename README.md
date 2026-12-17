@@ -202,6 +202,7 @@ and after closure:
 | `languages` | Accepted language codes, as a `frozenset[str]`. An empty set means the engine has no language argument and declares no languages. |
 | `auto_language` | Whether a language of `None` selects automatic detection. |
 | `single_utterance` | Whether SINGLE is supported; defaults to `False`. |
+| `max_concurrency` | Maximum number of model operations that may run at once on one engine. Accepts positive integers excluding booleans and defaults to `1`. In listenflow, preparation runs exclusively and recognition runs one stream at a time for every value. |
 | `transport` | In-process, WebSocket, gRPC, or HTTP per utterance. |
 | `input_format` | The audio representation accepted by the engine. |
 | `partial_mode` | Replace, append, commit-only, or no provisional output. |
@@ -226,15 +227,17 @@ The application interprets these values and decides when an engine is ready or s
 
 `prepare()` loads the model and performs trial inference. A second successful preparation does
 nothing; a failed preparation can be retried. Environment failures are reported by `prepare()`.
-Model operations wait in arrival order, and a waiting caller can cancel its operation. Recognition
-starts on the first event read. A second stream started during recognition or its cleanup raises
+The engine's declared `max_concurrency` limits how many model operations may run at once.
+Operations that must wait are served in arrival order, and callers can cancel while waiting.
+Preparation runs exclusively, so recognition waits for it to finish. Recognition starts on the
+first event read. A second stream started during recognition or its cleanup raises
 `EngineStateError` without disturbing the first stream.
 
 `aclose()` cancels active and waiting operations, waits for native work to finish, then releases
 resources. The closed engine cannot be prepared or used for recognition again. Overlapping
-`aclose()` calls share one release attempt. If release fails, each waiting call raises
-`InferenceError` with the original failure as its cause, and the next `aclose()` retries release.
-After resources have been released, further `aclose()` calls do nothing and finish normally.
+`aclose()` calls share one release attempt. If release fails, each waiting call receives the same
+error, and the next `aclose()` retries release. After resources have been released, further
+`aclose()` calls do nothing and finish normally.
 Capabilities and health remain readable after closure, including after a failed release.
 
 When stopping before the end of a stream, explicitly await the iterator's `aclose()` or use
@@ -243,7 +246,12 @@ and wait for its cleanup before the engine can be reused. Native work may need t
 Caller cancellation remains `asyncio.CancelledError`; cancellation by the engine's `aclose()` and
 operations after closure raise `EngineClosedError`. The caller supplies timeouts when needed.
 
-All engine errors inherit from `STTError` and also support the corresponding standard handler:
+When a module's load, recognition, or release hook raises an `STTError`, the core propagates that
+same exception. It wraps other `Exception` instances from those hooks in `InferenceError` and
+keeps the original exception as `__cause__`. A caller's PCM iterator can raise its own exception,
+which propagates unchanged. Incomplete PCM samples raise `ConfigurationError`.
+
+The following engine errors inherit from `STTError` and support the corresponding standard handler:
 
 | Error | Standard base | Meaning |
 | --- | --- | --- |
@@ -277,7 +285,9 @@ The module owns its recognition runtime, configuration, and supported platforms 
 
 Call the parent's `_mark_progress()` after processing a PCM chunk or completing an utterance decode.
 Map native and upstream errors into the appropriate `STTError` subclass and chain the original
-exception as the cause. A hook that cannot interrupt native inference must wait for it to finish.
+exception as the cause. See [Operation lifetime and errors](#operation-lifetime-and-errors) for
+how the core propagates hook exceptions. A hook that cannot interrupt native inference must wait
+for it to finish.
 
 Import core helpers from the package root. Use `from listenflow import validate_input_format`
 to validate an engine's `input_format` against an `accepted` tuple of `EngineInputFormat` members,
