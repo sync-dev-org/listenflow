@@ -39,6 +39,11 @@ native work to actually finish. `_health_details()` returns recognition fields o
 utterance decode completion. Pass it as `on_progress` when constructing an `UtteranceDecodePipeline`
 to give the parent sole ownership of the timestamp.
 
+For callers that retain their own PCM, `UtteranceBoundarySession` accepts the same `min_voiced_s`
+setting as the pipeline. After receiving `UtteranceEnd`, call
+`session.get_boundary_result(end.utterance_id)` to read the `UtteranceBoundaryResult` before
+decoding. See [Boundary results](utterances.md#boundary-results) for the fields and lookup behavior.
+
 ### Supporting one caller-selected utterance
 
 Set `single_utterance=True` in the engine's `EngineCapabilities` declaration, and accept the

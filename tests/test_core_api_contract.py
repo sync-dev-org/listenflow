@@ -197,6 +197,7 @@ def test_package_root_does_not_publish_language_constants_or_validators() -> Non
         "Segmentation",
         "TimestampDetail",
         "TranscriptEvent",
+        "UtteranceBoundaryResult",
         "UtteranceBoundarySession",
         "UtteranceBoundarySettings",
         "UtteranceDecodePipeline",

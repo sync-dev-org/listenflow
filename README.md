@@ -333,6 +333,10 @@ for a hook example.
   Call `finish_input()` when input ends, then drain `finalize_events()`.
   A start detected in the final short block is returned there, or before a recognition observation
   with text or metadata received first. `maybe_end_event()` waits until that start has been delivered.
+  When you retain PCM for decoding, configure the session's `min_voiced_s` (default `0.0`).
+  After receiving `UtteranceEnd`, call `session.get_boundary_result(end.utterance_id)` for the
+  `UtteranceBoundaryResult`. It reports whether to decode and the voiced start and end offsets
+  in seconds from the start of input.
 - `UtteranceDecodePipeline` receives PCM while decoding closed utterances in order. Its async
   `decode_utterance` callback receives a `ClosedUtterance` and returns an iterable of
   `ProvisionalObservation` or `FinalObservation` records. `stream()` yields transcript events

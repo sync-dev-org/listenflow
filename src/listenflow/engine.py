@@ -71,6 +71,20 @@ def validate_input_format(
     return input_format
 
 
+def _validate_duration(name: str, value: object, *, allow_zero: bool) -> float:
+    range_description = "non-negative" if allow_zero else "positive"
+    error_message = f"{name} must be a finite {range_description} number of seconds"
+    if type(value) not in (int, float):
+        raise ValueError(error_message)
+    try:
+        seconds = float(value)
+    except OverflowError as error:
+        raise ValueError(error_message) from error
+    if not math.isfinite(seconds) or (seconds < 0 if allow_zero else seconds <= 0):
+        raise ValueError(error_message)
+    return seconds
+
+
 def _validate_voice_rms_threshold(voice_rms_threshold: object) -> float:
     if (
         type(voice_rms_threshold) is not float
@@ -140,17 +154,7 @@ class UtteranceBoundarySettings:
             ("preroll_s", True),
             ("min_voiced_s", True),
         ):
-            value = getattr(self, name)
-            range_description = "non-negative" if allow_zero else "positive"
-            error_message = f"{name} must be a finite {range_description} number of seconds"
-            if type(value) not in (int, float):
-                raise ValueError(error_message)
-            try:
-                seconds = float(value)
-            except OverflowError as error:
-                raise ValueError(error_message) from error
-            if not math.isfinite(seconds) or (seconds < 0 if allow_zero else seconds <= 0):
-                raise ValueError(error_message)
+            seconds = _validate_duration(name, getattr(self, name), allow_zero=allow_zero)
             if name == "preroll_s" and not math.isfinite(seconds * SAMPLE_RATE_HZ):
                 raise ValueError(
                     f"{name} must produce a finite sample count at {SAMPLE_RATE_HZ} Hz"
@@ -353,6 +357,20 @@ class ClosedUtterance:
     end_offset_s: float
 
 
+@dataclass(frozen=True, slots=True)
+class UtteranceBoundaryResult:
+    """The voiced span and decoding decision for one closed PCM utterance.
+
+    Offsets are seconds from the start of input. The span excludes preroll and
+    trailing silence. ``accepted`` means the span meets the minimum for decoding.
+    """
+
+    utterance_id: int
+    voiced_start_offset_s: float
+    voiced_end_offset_s: float
+    accepted: bool
+
+
 @dataclass(slots=True)
 class _UtteranceEventState:
     utterance_id: int
@@ -392,6 +410,10 @@ class UtteranceBoundarySession:
     adding silence; a provisional observation timestamp beyond input end remains
     a lower bound.
 
+    Set ``min_voiced_s`` to a finite, non-negative number of seconds. The default
+    ``0.0`` accepts every PCM utterance. After its ``UtteranceEnd``, call
+    ``get_boundary_result`` with the utterance ID to read the decision.
+
     Only silence_threshold_s can be positional. Set voice_rms_threshold and all
     remaining fields by keyword; removed peak keywords and positional threshold
     values raise TypeError with normalized full-scale RMS configuration guidance.
@@ -399,6 +421,7 @@ class UtteranceBoundarySession:
 
     silence_threshold_s: float = field(kw_only=False)
     voice_rms_threshold: float
+    min_voiced_s: float = 0.0
     input_format: EngineInputFormat = EngineInputFormat.PCM_S16LE
     utterance_id: int = 1
     input_offset_s: float = 0.0
@@ -435,6 +458,11 @@ class UtteranceBoundarySession:
     )
     _pcm_blocks: _PCMBlockBuffer = field(init=False, repr=False)
     _processed_samples: int = field(default=0, init=False, repr=False)
+    _voiced_start_sample: int | None = field(default=None, init=False, repr=False)
+    _voiced_end_sample: int | None = field(default=None, init=False, repr=False)
+    _boundary_results: dict[int, UtteranceBoundaryResult] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pending_input_events: list[TranscriptEvent] = field(
         default_factory=list, init=False, repr=False
     )
@@ -446,6 +474,7 @@ class UtteranceBoundarySession:
             accepted=_RAW_PCM_INPUT_FORMATS,
         )
         self.voice_rms_threshold = _validate_voice_rms_threshold(self.voice_rms_threshold)
+        self.min_voiced_s = _validate_duration("min_voiced_s", self.min_voiced_s, allow_zero=True)
         self._pcm_blocks = _PCMBlockBuffer(self.input_format)
         self._processed_samples = round(self.input_offset_s * SAMPLE_RATE_HZ)
 
@@ -476,7 +505,7 @@ class UtteranceBoundarySession:
         return events
 
     def _observe_pcm_block(self, block: bytes) -> list[TranscriptEvent]:
-        start_s = self._processed_samples / SAMPLE_RATE_HZ
+        start_sample = self._processed_samples
         self._processed_samples += len(block) // _SAMPLE_WIDTH_BYTES[self.input_format]
         end_s = self._processed_samples / SAMPLE_RATE_HZ
         events: list[TranscriptEvent] = []
@@ -485,9 +514,13 @@ class UtteranceBoundarySession:
             input_format=self.input_format,
             voice_rms_threshold=self.voice_rms_threshold,
         ):
+            if self._voiced_start_sample is None:
+                self._voiced_start_sample = start_sample
+            self._voiced_end_sample = self._processed_samples
             self.last_voice_offset_s = end_s
             self.pending_end_ts = None
             if not self.in_utterance:
+                start_s = start_sample / SAMPLE_RATE_HZ
                 self.in_utterance = True
                 self.emitted_start = True
                 self._current_start_offset_s = start_s
@@ -605,6 +638,17 @@ class UtteranceBoundarySession:
     def has_unfinalized_provisional(self) -> bool:
         return self.emitted_partial and not self._latest_provisional_finalized
 
+    def get_boundary_result(self, utterance_id: int) -> UtteranceBoundaryResult:
+        """Read the result of a closed PCM utterance by ID.
+
+        The session retains the result for its lifetime. Raises ValueError if
+        the ID has no closed PCM boundary result.
+        """
+        try:
+            return self._boundary_results[utterance_id]
+        except KeyError:
+            raise ValueError(f"no boundary result for utterance_id {utterance_id}") from None
+
     def finalize_events(
         self,
         *,
@@ -684,7 +728,7 @@ class UtteranceBoundarySession:
             start_offset_s=self._current_start_offset_s,
             end_offset_s=self.pending_end_ts,
         )
-        self._reset_current_event_state(advance_id=True)
+        self._advance_utterance()
         return closed
 
     def _finalize_closed_events_for_pipeline(
@@ -721,9 +765,12 @@ class UtteranceBoundarySession:
             del self._closed_utterances[utterance_id]
         except KeyError:
             raise ValueError(f"unknown or expired utterance_id {utterance_id}") from None
+        # The pipeline's private session can release the already consumed decision.
+        self._boundary_results.pop(utterance_id, None)
 
     def _discard_closed_utterances(self) -> None:
         self._closed_utterances.clear()
+        self._boundary_results.clear()
 
     def _event_state(
         self,
@@ -781,13 +828,25 @@ class UtteranceBoundarySession:
         is_current: bool,
     ) -> None:
         if is_current:
-            self._reset_current_event_state(advance_id=True)
+            self._advance_utterance()
         else:
             del self._closed_utterances[state.utterance_id]
 
-    def _reset_current_event_state(self, *, advance_id: bool) -> None:
-        if advance_id:
-            self.utterance_id += 1
+    def _advance_utterance(self) -> None:
+        start_sample = self._voiced_start_sample
+        end_sample = self._voiced_end_sample
+        if start_sample is not None and end_sample is not None:
+            # Subtract sample positions before converting the duration to seconds.
+            voiced_samples = end_sample - start_sample
+            self._boundary_results[self.utterance_id] = UtteranceBoundaryResult(
+                utterance_id=self.utterance_id,
+                voiced_start_offset_s=start_sample / SAMPLE_RATE_HZ,
+                voiced_end_offset_s=end_sample / SAMPLE_RATE_HZ,
+                accepted=voiced_samples / SAMPLE_RATE_HZ >= self.min_voiced_s,
+            )
+        self._voiced_start_sample = None
+        self._voiced_end_sample = None
+        self.utterance_id += 1
         self.pending_end_ts = None
         self.in_utterance = False
         self.emitted_start = False
@@ -902,6 +961,7 @@ class UtteranceDecodePipeline:
         session = UtteranceBoundarySession(
             silence_threshold_s=self._boundary_settings.silence_threshold_s,
             voice_rms_threshold=self._boundary_settings.voice_rms_threshold,
+            min_voiced_s=self._boundary_settings.min_voiced_s,
             input_format=self._input_format,
         )
         next_emit_utterance_id = 1
@@ -942,39 +1002,30 @@ class UtteranceDecodePipeline:
                     return
                 next_emit_utterance_id += 1
 
-        def close_current_utterance(pcm: bytes, *, voice_start_s: float) -> None:
-            if segmentation is Segmentation.AUTO:
-                if session.last_voice_offset_s is None:
-                    raise RuntimeError("active utterance has no voiced audio")
-                # Recover whole samples so rounding cannot shorten an exact threshold.
-                voiced_samples = round(
-                    (session.last_voice_offset_s - voice_start_s) * SAMPLE_RATE_HZ
-                )
-                if voiced_samples / SAMPLE_RATE_HZ < self._boundary_settings.min_voiced_s:
-                    utterance = session._close_current_utterance(pcm)
-                    queue_events(
-                        session._finalize_closed_events_for_pipeline(utterance.utterance_id)
-                    )
-                    return
+        def close_current_utterance(pcm: bytes) -> None:
             utterance = session._close_current_utterance(pcm)
+            if (
+                segmentation is Segmentation.AUTO
+                and not session.get_boundary_result(utterance.utterance_id).accepted
+            ):
+                queue_events(session._finalize_closed_events_for_pipeline(utterance.utterance_id))
+                return
             self._pending_decode_utterances += 1
             decode_queue.put_nowait(utterance)
 
         async def receive_pcm() -> None:
             nonlocal stop_requested
             current_pcm: bytearray | None = None
-            voice_start_s = 0.0
             preroll_pcm = bytearray()
             sample_width = _SAMPLE_WIDTH_BYTES[self._input_format]
             preroll_bytes = round(self._boundary_settings.preroll_s * SAMPLE_RATE_HZ) * sample_width
 
             def receive_block(block: bytes) -> None:
-                nonlocal current_pcm, voice_start_s, preroll_pcm
+                nonlocal current_pcm, preroll_pcm
                 was_in_utterance = session.in_utterance
                 block_start_s = session.input_offset_s
                 events = session._observe_pcm_block(block)
                 if not was_in_utterance and session.in_utterance:
-                    voice_start_s = block_start_s
                     start_samples = round(block_start_s * SAMPLE_RATE_HZ) - (
                         len(preroll_pcm) // sample_width
                     )
@@ -994,7 +1045,7 @@ class UtteranceDecodePipeline:
                 if session.in_utterance and session.pending_end_ts is not None:
                     if current_pcm is None:
                         raise RuntimeError("active utterance has no PCM buffer")
-                    close_current_utterance(bytes(current_pcm), voice_start_s=voice_start_s)
+                    close_current_utterance(bytes(current_pcm))
                     current_pcm = None
 
             try:
@@ -1032,7 +1083,7 @@ class UtteranceDecodePipeline:
                     if current_pcm is None:
                         raise RuntimeError("active utterance has no PCM buffer")
                     session.pending_end_ts = session.input_offset_s
-                    close_current_utterance(bytes(current_pcm), voice_start_s=voice_start_s)
+                    close_current_utterance(bytes(current_pcm))
                 decode_queue.put_nowait(decode_done)
             except BaseException as error:
                 if not stop_requested:

@@ -234,6 +234,11 @@ waits until the start has been delivered. This direct path fits engines that alr
 recognition observations and leaves closing an utterance to `maybe_end_event()`.
 Use the pipeline for chunk-independent segmentation when a chunk can contain several utterances.
 
+If your code retains the PCM, set `min_voiced_s` on `UtteranceBoundarySession`. After receiving
+`UtteranceEnd`, call `session.get_boundary_result(end.utterance_id)` for the
+[`UtteranceBoundaryResult`](api/utterances.md#boundary-results) with the decision to decode and
+the voiced span in seconds from input start.
+
 `UtteranceDecodePipeline` fits engines that decode complete utterances. Configure silence, voice
 threshold, preroll, and the minimum voiced span with `UtteranceBoundarySettings`, and supply an async
 decoding callback. In AUTO mode, `min_voiced_s` defaults to `0.0`, which decodes every utterance.

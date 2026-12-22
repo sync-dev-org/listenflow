@@ -72,6 +72,26 @@ metadata alone.
       members: null
       filters: ["!^_"]
 
+## Boundary results
+
+If you retain PCM for later decoding, pass `min_voiced_s` to `UtteranceBoundarySession`.
+The threshold is a finite, non-negative number of seconds and defaults to `0.0`, which accepts
+every PCM utterance. When `maybe_end_event()` or `finalize_events()` delivers an `UtteranceEnd`,
+call `session.get_boundary_result(end.utterance_id)` before starting transcription.
+
+The returned `UtteranceBoundaryResult` contains the `utterance_id`, `voiced_start_offset_s`,
+`voiced_end_offset_s`, and `accepted`. Offsets are seconds from the start of input. The voiced
+span starts with the first voiced block and ends with the last voiced block, including silence
+between them. Preroll and trailing silence are outside the span. The session uses the actual
+sample count of the final short block and accepts spans that meet or exceed the minimum.
+`accepted` reports eligibility for decoding.
+
+The result is immutable and can be read by ID for the lifetime of the session. A lookup raises
+`ValueError` when the ID has no closed PCM boundary result. That includes utterances that are
+still open or that closed from recognition observations alone.
+
+::: listenflow.engine.UtteranceBoundaryResult
+
 ## Utterance decoding
 
 The decoding callback receives a closed utterance and returns provisional or final observations.
@@ -100,9 +120,9 @@ through the last voiced block's end, including intervening silence and excluding
 trailing silence. Preroll retains the configured number of samples before the first voiced block,
 limited by input start and the previous utterance's end.
 
-Utterances shorter than `min_voiced_s` are not decoded and create no metadata. They emit only
-`UtteranceStart` and `UtteranceEnd`, including when input ends before silence closes them. SINGLE
-bypasses this filter.
+The pipeline uses the session's boundary decision to send accepted utterances to the decoding
+callback. Utterances shorter than `min_voiced_s` emit only `UtteranceStart` and `UtteranceEnd`,
+including when input ends before silence closes them. SINGLE bypasses this filter.
 
 Both modes validate complete s16le or float32 samples. Invalid segmentation or incomplete samples
 raise `ValueError` on this standalone helper; `STTEngineBase` reports invalid stream configuration
